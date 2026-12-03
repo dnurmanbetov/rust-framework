@@ -132,7 +132,7 @@ pub async fn dump(connection: &AnyConnection, path: &Path, migration_data: bool)
     let migration_data = migration_data && connection.schema().has_table("migrations").await?;
     let dumped = match connection.driver() {
         #[cfg(feature = "database-postgres")]
-        Driver::Postgres => {
+        Driver::Postgres | Driver::Spanner => {
             let client = Client::postgres(connection)?;
             let mut dumped = client
                 .run("pg_dump", &["--no-owner", "--no-acl", "--schema-only"], None)
@@ -254,7 +254,7 @@ async fn dump_sqlite(connection: &AnyConnection, migration_data: bool) -> Result
 pub async fn load(connection: &AnyConnection, dump: &SchemaFile) -> Result<()> {
     match connection.driver() {
         #[cfg(feature = "database-postgres")]
-        Driver::Postgres => {
+        Driver::Postgres | Driver::Spanner => {
             let client = Client::postgres(connection)?;
             let stdin = Some(dump.contents());
             if dump.is_sql() {

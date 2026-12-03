@@ -155,7 +155,7 @@ fn normalize_cloud_credentials(url: &mut String) {
     let Some((scheme, rest)) = url.split_once("://") else {
         return;
     };
-    if !matches!(scheme, "postgres" | "postgresql" | "mysql" | "mariadb") {
+    if !matches!(scheme, "postgres" | "postgresql" | "spanner" | "mysql" | "mariadb") {
         return;
     }
 
@@ -496,6 +496,13 @@ pub enum Source {
 }
 
 impl Source {
+    /// Returns whether this source names Cloud Spanner, reached through PGAdapter's PostgreSQL
+    /// interface with a `spanner://` URL.
+    #[doc(hidden)]
+    pub fn is_spanner(&self) -> bool {
+        matches!(self, Self::Url(url) if url.starts_with("spanner:"))
+    }
+
     /// Returns whether this source names a MariaDB server rather than a MySQL one.
     #[doc(hidden)]
     pub fn is_mariadb(&self) -> bool {

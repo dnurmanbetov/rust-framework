@@ -11,6 +11,9 @@ use crate::db::{AnyConnection, Driver};
 /// procedures, types, domains, and sequences that remain, except those an extension owns, so a
 /// schema dump can create them again.
 pub async fn drop_all(connection: &AnyConnection) -> Result<()> {
+    if connection.driver() == Driver::Spanner {
+        return drop_all_spanner(connection).await;
+    }
     let (views, tables) = objects(connection).await?;
     let mut statements = Vec::new();
     if !views.is_empty() {
@@ -19,7 +22,7 @@ pub async fn drop_all(connection: &AnyConnection) -> Result<()> {
     if !tables.is_empty() {
         statements.push(format!("DROP TABLE {}", tables.join(", ")));
     }
-    if connection.driver() == Driver::Postgres {
+    if connection.driver().is_postgres() {
         let rows = connection
             .query(POSTGRES_OTHER_OBJECTS)
             .use_write_connection()
@@ -34,7 +37,7 @@ pub async fn drop_all(connection: &AnyConnection) -> Result<()> {
     }
 
     match connection.driver() {
-        Driver::Postgres => {
+        Driver::Postgres | Driver::Spanner => {
             let sql = statements
                 .iter()
                 .map(|drop| format!("{drop} CASCADE"))
@@ -129,7 +132,7 @@ const POSTGRES_OTHER_OBJECTS: &str = "\
 /// its shadow tables, which SQLite drops with it.
 async fn objects(connection: &AnyConnection) -> Result<(Vec<String>, Vec<String>)> {
     let sql = match connection.driver() {
-        Driver::Postgres => {
+        Driver::Postgres | Driver::Spanner => {
             "SELECT quote_ident(schemaname) || '.' || quote_ident(viewname) AS name, 1 AS is_view FROM pg_views \
              WHERE schemaname = ANY (current_schemas(false)) \
              UNION ALL SELECT quote_ident(schemaname) || '.' || quote_ident(tablename), 0 FROM pg_tables \
@@ -158,4 +161,29 @@ async fn objects(connection: &AnyConnection) -> Result<(Vec<String>, Vec<String>
     }
 
     Ok((views, tables))
+}
+
+/// Spanner drops nothing with `CASCADE`, so its views, foreign keys, and secondary indexes go
+/// before the tables, one statement each.
+async fn drop_all_spanner(connection: &AnyConnection) -> Result<()> {
+    let rows = connection
+        .query(
+            "SELECT 'DROP VIEW \"' || table_name || '\"' AS statement, 1 AS rank FROM information_schema.views \
+             WHERE table_schema = 'public' \
+             UNION ALL SELECT 'ALTER TABLE \"' || table_name || '\" DROP CONSTRAINT \"' || constraint_name || '\"', 2 \
+             FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type = 'FOREIGN KEY' \
+             UNION ALL SELECT 'DROP INDEX \"' || index_name || '\"', 3 FROM information_schema.indexes \
+             WHERE table_schema = 'public' AND index_type = 'INDEX' AND spanner_is_managed = 'NO' \
+             UNION ALL SELECT 'DROP TABLE \"' || table_name || '\"', 4 FROM information_schema.tables \
+             WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY rank, statement",
+        )
+        .use_write_connection()
+        .select()
+        .await?;
+    for row in &rows {
+        let statement: String = row.try_get("statement")?;
+        connection.query(AssertSqlSafe(statement)).unprepared().await?;
+    }
+
+    Ok(())
 }

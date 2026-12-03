@@ -482,7 +482,7 @@ impl<DB: Backend> Connection<DB> {
     {
         let sql = match DB::DRIVER {
             Driver::Sqlite => "SELECT sqlite_version()",
-            Driver::Postgres | Driver::MySql | Driver::MariaDb => "SELECT version()",
+            Driver::Postgres | Driver::Spanner | Driver::MySql | Driver::MariaDb => "SELECT version()",
         };
         self.query(sql)
             .use_write_connection()

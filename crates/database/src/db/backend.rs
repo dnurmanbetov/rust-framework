@@ -155,6 +155,14 @@ mod private {
     sealed!(sqlx::Sqlite);
 }
 
+/// PGAdapter speaks PostgreSQL's protocol, so a `spanner://` URL connects as a `postgres://` one...
+pub(crate) fn postgres_url(url: &str) -> std::borrow::Cow<'_, str> {
+    match url.strip_prefix("spanner:") {
+        Some(rest) => format!("postgres:{rest}").into(),
+        None => url.into(),
+    }
+}
+
 fn has_scheme(url: &str, schemes: &[&str]) -> bool {
     url.split_once(':').is_some_and(|(scheme, _)| schemes.contains(&scheme))
 }
@@ -183,7 +191,7 @@ fn host_and_port(address: &str) -> Result<(&str, Option<u16>)> {
 
 fn connect_options<DB: Backend>(source: &Source) -> Result<<DB::Connection as sqlx::Connection>::Options> {
     match source {
-        Source::Url(url) => Ok(url.parse()?),
+        Source::Url(url) => Ok(postgres_url(url).parse()?),
         native => DB::native(native)
             .cloned()
             .ok_or_else(|| crate::error::fail(format!("database options don't use {}", DB::NAME))),
@@ -211,6 +219,11 @@ impl Backend for sqlx::Postgres {
     const DRIVER: Driver = Driver::Postgres;
 
     connection_methods!();
+
+    fn accepts(source: &Source) -> bool {
+        Self::native(source).is_some()
+            || matches!(source, Source::Url(url) if has_scheme(url, &["postgres", "postgresql", "spanner"]))
+    }
 
     fn native(source: &Source) -> Option<&sqlx::postgres::PgConnectOptions> {
         match source {

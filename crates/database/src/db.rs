@@ -424,6 +424,7 @@ impl Entry {
     fn driver<DB: Backend>(&self) -> Driver {
         match DB::DRIVER {
             Driver::MySql if self.config.source.is_mariadb() => Driver::MariaDb,
+            Driver::Postgres if self.config.source.is_spanner() => Driver::Spanner,
             driver => driver,
         }
     }

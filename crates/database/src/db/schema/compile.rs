@@ -45,13 +45,13 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
         Operation::Rename { from, to } => {
             let sql = match driver {
                 Driver::MySql | Driver::MariaDb => format!("rename table {} to {}", ddl.table(from), ddl.table(to)),
-                Driver::Postgres | Driver::Sqlite => {
+                Driver::Postgres | Driver::Spanner | Driver::Sqlite => {
                     format!("alter table {} rename to {}", ddl.table(from), ddl.quote(&to.name))
                 }
             };
             ddl.sql(sql);
             // PostgreSQL names a primary key after its table, and `drop_primary` looks for that name.
-            if driver == Driver::Postgres {
+            if driver.is_postgres() {
                 let sql = format!(
                     "alter index if exists {} rename to {}",
                     ddl.index_in_schema(from, &format!("{}_pkey", from.name)),
@@ -61,7 +61,7 @@ pub(crate) fn plan(driver: Driver, operation: &Operation) -> Result<Vec<Step>> {
             }
         }
         Operation::VectorExtension => match driver {
-            Driver::Postgres => ddl.sql("create extension if not exists vector".into()),
+            Driver::Postgres | Driver::Spanner => ddl.sql("create extension if not exists vector".into()),
             Driver::MySql | Driver::MariaDb | Driver::Sqlite => {
                 return Err(crate::error::fail("the vector extension is a PostgreSQL extension"));
             }
@@ -144,7 +144,7 @@ impl Ddl {
             }
         }
         // MySQL and MariaDB write the comment into `create table`.
-        if self.driver == Driver::Postgres
+        if self.driver.is_postgres()
             && let Some(comment) = &options.comment
         {
             self.table_comment(blueprint, comment)?;
@@ -195,7 +195,7 @@ impl Ddl {
             if let Some(value) = column.starting_value {
                 let table = self.table(&blueprint.table);
                 match self.driver {
-                    Driver::Postgres => {
+                    Driver::Postgres | Driver::Spanner => {
                         let sequence = sequence(self.driver, &blueprint.table, &column.name);
                         self.sql(format!("alter sequence {sequence} restart with {value}"));
                     }
@@ -206,7 +206,7 @@ impl Ddl {
                 }
             }
             // A changed column's definition replaces the old one whole, including its comment.
-            if self.driver == Driver::Postgres && (column.comment.is_some() || column.change) {
+            if self.driver.is_postgres() && (column.comment.is_some() || column.change) {
                 let comment = match &column.comment {
                     Some(comment) => self.text(comment)?,
                     None => "null".into(),
@@ -234,7 +234,7 @@ impl Ddl {
                 self.sql(sql);
             }
             Command::DropColumns(drop) => match self.driver {
-                Driver::Postgres | Driver::MySql | Driver::MariaDb => {
+                Driver::Postgres | Driver::Spanner | Driver::MySql | Driver::MariaDb => {
                     let keyword = if self.is_mysql() { "drop" } else { "drop column" };
                     let drops: Vec<String> = drop
                         .columns
@@ -259,7 +259,7 @@ impl Ddl {
                 self.sql(sql);
             }
             Command::DropPrimary => match self.driver {
-                Driver::Postgres => {
+                Driver::Postgres | Driver::Spanner => {
                     let name = self.quote(&format!("{}_pkey", blueprint.table.name));
                     self.sql(format!("alter table {table} drop constraint {name}"));
                 }
@@ -274,7 +274,7 @@ impl Ddl {
                     (Driver::MySql | Driver::MariaDb, _) => {
                         format!("alter table {table} drop index {}", self.quote(name))
                     }
-                    (Driver::Postgres | Driver::Sqlite, _) => {
+                    (Driver::Postgres | Driver::Spanner | Driver::Sqlite, _) => {
                         format!("drop index {}", self.index_in_schema(&blueprint.table, name))
                     }
                 };
@@ -282,7 +282,9 @@ impl Ddl {
             }
             Command::DropForeign(name) => {
                 let sql = match self.driver {
-                    Driver::Postgres => format!("alter table {table} drop constraint {}", self.quote(name)),
+                    Driver::Postgres | Driver::Spanner => {
+                        format!("alter table {table} drop constraint {}", self.quote(name))
+                    }
                     Driver::MySql | Driver::MariaDb => {
                         format!("alter table {table} drop foreign key {}", self.quote(name))
                     }
@@ -293,7 +295,7 @@ impl Ddl {
             Command::DropCheck(name) => {
                 let sql = match self.driver {
                     Driver::MySql => format!("alter table {table} drop check {}", self.quote(name)),
-                    Driver::Postgres | Driver::MariaDb => {
+                    Driver::Postgres | Driver::Spanner | Driver::MariaDb => {
                         format!("alter table {table} drop constraint {}", self.quote(name))
                     }
                     Driver::Sqlite => unreachable!("SQLite rebuilds the table to drop a check"),
@@ -301,7 +303,7 @@ impl Ddl {
                 self.sql(sql);
             }
             Command::RenameIndex { from, to } => match self.driver {
-                Driver::Postgres => {
+                Driver::Postgres | Driver::Spanner => {
                     let sql = format!(
                         "alter index {} rename to {}",
                         self.index_in_schema(&blueprint.table, from),
@@ -380,7 +382,7 @@ impl Ddl {
                 self.push_algorithm(&mut sql, column.instant, column.lock);
                 self.sql(sql);
             }
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let name = self.quote(&column.name);
                 let mut clauses = vec![format!("alter column {name} type {}", self.change_type(column)?)];
                 if let Some(collation) = &column.collation {
@@ -449,7 +451,7 @@ impl Ddl {
 
     fn add_primary(&mut self, blueprint: &Blueprint, columns: &[String]) {
         match self.driver {
-            Driver::Postgres | Driver::MySql | Driver::MariaDb => {
+            Driver::Postgres | Driver::Spanner | Driver::MySql | Driver::MariaDb => {
                 let sql = format!(
                     "alter table {} add primary key ({})",
                     self.table(&blueprint.table),
@@ -504,6 +506,16 @@ impl Ddl {
         };
         let mut sql = match (self.driver, index.kind) {
             (_, IndexKind::Primary) => unreachable!("primary keys aren't indexes here"),
+            // Spanner has no unique constraints, only unique indexes, and builds every index online...
+            (Driver::Spanner, IndexKind::Unique | IndexKind::Index) => {
+                let unique = if index.kind == IndexKind::Unique { "unique " } else { "" };
+                format!("create {unique}index {quoted} on {table} ({columns})")
+            }
+            (Driver::Spanner, IndexKind::FullText | IndexKind::Spatial | IndexKind::Vector) => {
+                return Err(crate::error::fail(format!(
+                    "full-text, spatial, and vector indexes don't run on Spanner, as index `{name}`"
+                )));
+            }
             (Driver::Postgres, IndexKind::Unique) if index.online => {
                 self.sql(format!(
                     "create unique index concurrently {quoted} on {table} ({columns})"
@@ -617,7 +629,7 @@ impl Ddl {
     fn table_comment(&mut self, blueprint: &Blueprint, comment: &str) -> Result<()> {
         let table = self.table(&blueprint.table);
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let sql = format!("comment on table {table} is {}", self.text(comment)?);
                 self.sql(sql);
             }
@@ -653,7 +665,7 @@ impl Ddl {
         let mut sql = format!("{} {}", self.quote(&column.name), self.column_type(column)?);
 
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 if let Some(collation) = &column.collation {
                     let _ = write!(sql, " collate {}", self.quote(collation));
                 }
@@ -775,6 +787,35 @@ impl Ddl {
             ))
         };
         let sql = match self.driver {
+            Driver::Spanner => match &column.kind {
+                Type::Char(length) | Type::String(length) => format!("varchar({length})"),
+                Type::Text(_) => "text".into(),
+                // Sequential keys would hotspot one split, so identities count in bit-reversed order...
+                Type::Integer {
+                    auto_increment: true, ..
+                } => "bigint generated by default as identity (bit_reversed_positive)".into(),
+                Type::Integer { .. } | Type::Year => "bigint".into(),
+                Type::Float(precision) if *precision <= 24 => "real".into(),
+                Type::Float(_) | Type::Double => "double precision".into(),
+                Type::Decimal { .. } => "numeric".into(),
+                Type::Boolean => "boolean".into(),
+                Type::Enum(values) => format!(
+                    "varchar(255) check ({} in ({}))",
+                    self.quote(&column.name),
+                    self.list(values)?
+                ),
+                Type::Json | Type::Jsonb => "jsonb".into(),
+                Type::Date => "date".into(),
+                Type::DateTime { .. } | Type::Timestamp { .. } => "timestamptz".into(),
+                Type::Binary { .. } => "bytea".into(),
+                Type::Uuid => "varchar(36)".into(),
+                Type::Ulid => "varchar(26)".into(),
+                Type::IpAddress => "varchar(45)".into(),
+                Type::MacAddress => "varchar(17)".into(),
+                Type::Set(_) | Type::Time { .. } | Type::Geometry | Type::Geography | Type::Vector(_) => {
+                    return Err(unsupported("Spanner"));
+                }
+            },
             Driver::Postgres => match &column.kind {
                 Type::Char(length) => format!("char({length})"),
                 Type::String(length) => format!("varchar({length})"),
@@ -926,7 +967,9 @@ impl Ddl {
                     "MySQL and MariaDB comments and enumeration values can't contain `\\` or NUL, as in `{text}`"
                 ))
             }),
-            Driver::Postgres | Driver::Sqlite => Ok(escape(self.driver, Literal::from(text))?.as_str().to_owned()),
+            Driver::Postgres | Driver::Spanner | Driver::Sqlite => {
+                Ok(escape(self.driver, Literal::from(text))?.as_str().to_owned())
+            }
         }
     }
 

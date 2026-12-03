@@ -137,22 +137,22 @@ mod tests {
     fn literals_become_placeholders_and_placeholders_stay() {
         for (driver, sql, sanitized) in [
             (
-                Driver::Postgres,
+                Driver::Postgres | Driver::Spanner,
                 r#"select "id" from "users" where "email" = 'a@b.test' and "age" > 41 and "id" = $1"#,
                 r#"select "id" from "users" where "email" = ? and "age" > ? and "id" = $1"#,
             ),
             (
-                Driver::Postgres,
+                Driver::Postgres | Driver::Spanner,
                 "select 'it''s'::text, 1.5e3, .5, -7",
                 "select ?::text, ?, ?, -?",
             ),
             (
-                Driver::Postgres,
+                Driver::Postgres | Driver::Spanner,
                 "select $$secret$$, $tag$a $$ b$tag$, E'a\\'b'",
                 "select ?, ?, ?",
             ),
             (
-                Driver::Postgres,
+                Driver::Postgres | Driver::Spanner,
                 "select x'ff', b'01', table2.col1 from t1",
                 "select ?, ?, table2.col1 from t1",
             ),
@@ -174,12 +174,12 @@ mod tests {
 
     #[test]
     fn unparsable_text_is_left_out() {
-        assert_eq!(sanitize("select 'secret", Driver::Postgres), None);
-        assert_eq!(sanitize("select $$secret", Driver::Postgres), None);
+        assert_eq!(sanitize("select 'secret", Driver::Postgres | Driver::Spanner), None);
+        assert_eq!(sanitize("select $$secret", Driver::Postgres | Driver::Spanner), None);
         assert_eq!(sanitize("select /* secret", Driver::Sqlite), None);
         // PostgreSQL's standard strings don't escape with backslashes, so this one ends after `\`...
         assert_eq!(
-            sanitize(r"select 'a\', 'secret'", Driver::Postgres).as_deref(),
+            sanitize(r"select 'a\', 'secret'", Driver::Postgres | Driver::Spanner).as_deref(),
             Some("select ?, ?")
         );
         // ...while MySQL's do, so the quote never closes.

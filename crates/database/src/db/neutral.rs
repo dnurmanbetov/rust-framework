@@ -84,6 +84,8 @@ pub enum Driver {
     MariaDb,
     /// SQLite.
     Sqlite,
+    /// Cloud Spanner's PostgreSQL dialect, through PGAdapter. A `spanner://` URL selects it.
+    Spanner,
 }
 
 /// The database's name, such as `PostgreSQL` or `MariaDB`.
@@ -94,11 +96,19 @@ impl fmt::Display for Driver {
             Self::MySql => "MySQL",
             Self::MariaDb => "MariaDB",
             Self::Sqlite => "SQLite",
+            Self::Spanner => "Spanner",
         })
     }
 }
 
 impl Driver {
+    /// Whether the connection speaks PostgreSQL's SQL: PostgreSQL itself, or Spanner's PostgreSQL
+    /// dialect through PGAdapter.
+    #[must_use]
+    pub const fn is_postgres(self) -> bool {
+        matches!(self, Self::Postgres | Self::Spanner)
+    }
+
     /// Whether an insert can return the row it inserted, with `returning`. MariaDB can from 10.5,
     /// and the bundled SQLite from 3.35.
     pub(crate) const fn returns_inserted_rows(self) -> bool {

@@ -27,7 +27,7 @@ impl MissingDatabase {
             .and_then(sqlx::Error::as_database_error);
         let missing = match connection.driver() {
             #[cfg(feature = "database-postgres")]
-            Driver::Postgres => error
+            Driver::Postgres | Driver::Spanner => error
                 .and_then(|error| error.try_downcast_ref::<sqlx::postgres::PgDatabaseError>())
                 .is_some_and(|error| error.code() == "3D000"),
             #[cfg(feature = "database-mysql")]
@@ -52,7 +52,7 @@ impl MissingDatabase {
 
         let (name, source) = match connection.driver() {
             #[cfg(feature = "database-postgres")]
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let options = <sqlx::Postgres as Backend>::options(&source, Path::new(""), None)?;
                 let name = database_name(options.get_database())?;
                 (name, Source::Postgres(options.database("postgres")))
@@ -78,7 +78,7 @@ impl MissingDatabase {
     /// Create the database on its server.
     pub async fn create(self, manager: &DatabaseManager) -> Result<()> {
         let sql = match self.driver {
-            Driver::Postgres => format!("CREATE DATABASE \"{}\"", self.name.replace('"', "\"\"")),
+            Driver::Postgres | Driver::Spanner => format!("CREATE DATABASE \"{}\"", self.name.replace('"', "\"\"")),
             Driver::MySql | Driver::MariaDb => {
                 format!("CREATE DATABASE IF NOT EXISTS `{}`", self.name.replace('`', "``"))
             }

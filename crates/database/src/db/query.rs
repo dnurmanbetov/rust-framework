@@ -188,7 +188,9 @@ impl<'c, DB: Backend> Query<'c, DB> {
         use std::fmt::Write;
 
         match DB::DRIVER {
-            Driver::Postgres => write!(sql, "${}", self.bindings.len() + 1).expect("writing to a String cannot fail"),
+            Driver::Postgres | Driver::Spanner => {
+                write!(sql, "${}", self.bindings.len() + 1).expect("writing to a String cannot fail")
+            }
             Driver::MySql | Driver::MariaDb | Driver::Sqlite => sql.push('?'),
         }
 
@@ -281,7 +283,7 @@ impl<'c, DB: Backend> Query<'c, DB> {
 /// savepoint command.
 pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
     let system = match driver {
-        Driver::Postgres => "postgresql",
+        Driver::Postgres | Driver::Spanner => "postgresql",
         Driver::MariaDb => "mariadb",
         Driver::MySql => "mysql",
         Driver::Sqlite => "sqlite",
@@ -925,7 +927,7 @@ where
             let execution = match query.source {
                 Source::Transaction { pinned, .. } => {
                     let mut locked = pinned.lock().await.map_err(|error| info.locate(error))?;
-                    let declared = if matches!(DB::DRIVER, Driver::Postgres) {
+                    let declared = if matches!(DB::DRIVER, Driver::Postgres | Driver::Spanner) {
                         declare(&mut locked, &info.sql, arguments.clone(), &info).await?
                     } else {
                         None

@@ -149,6 +149,14 @@ impl<'a> Schema<'a> {
                 Driver::Postgres => on
                     .query("select count(*) from pg_class where oid = to_regclass($1) and relkind in ('r', 'p')".into())
                     .bind(table.quoted(driver)),
+                Driver::Spanner => on
+                    .query(
+                        "select count(*) from information_schema.tables where table_schema = coalesce($1, 'public') \
+                         and table_name = $2 and table_type = 'BASE TABLE'"
+                            .into(),
+                    )
+                    .bind(table.schema.clone())
+                    .bind(table.name.clone()),
                 Driver::MySql | Driver::MariaDb => on
                     .query(
                         "select count(*) from information_schema.tables where table_schema = coalesce(?, database()) \
@@ -304,6 +312,24 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
+                Driver::Spanner => on
+                    .query(
+                        "select kc.constraint_name as name, \
+                         string_agg(kc.column_name, ',' order by kc.ordinal_position) as columns, \
+                         min(ccu.table_schema) as foreign_schema, min(ccu.table_name) as foreign_table, \
+                         string_agg(ccu.column_name, ',' order by kc.ordinal_position) as foreign_columns, \
+                         min(rc.update_rule) as on_update, min(rc.delete_rule) as on_delete \
+                         from information_schema.key_column_usage kc \
+                         join information_schema.referential_constraints rc \
+                         on rc.constraint_schema = kc.constraint_schema and rc.constraint_name = kc.constraint_name \
+                         join information_schema.constraint_column_usage ccu \
+                         on ccu.constraint_schema = kc.constraint_schema and ccu.constraint_name = kc.constraint_name \
+                         where kc.table_schema = coalesce($1, 'public') and kc.table_name = $2 \
+                         group by kc.constraint_name order by kc.constraint_name"
+                            .into(),
+                    )
+                    .bind(table.schema.clone())
+                    .bind(table.name.clone()),
                 Driver::Postgres => on
                     .query(
                         "select c.conname as name, string_agg(la.attname, ',' order by k.ord) as columns, \
@@ -433,6 +459,10 @@ impl<'a> Schema<'a> {
         let mut on = self.on;
         Box::pin(async move {
             let sql = match on.driver() {
+                Driver::Spanner => {
+                    "select table_name as name, table_schema as schema from information_schema.tables \
+                     where table_schema = 'public' and table_type = 'BASE TABLE' order by table_name"
+                }
                 Driver::Postgres => {
                     "select c.relname as name, n.nspname as schema from pg_class c \
                      join pg_namespace n on n.oid = c.relnamespace \
@@ -486,6 +516,17 @@ impl<'a> Schema<'a> {
         Box::pin(async move {
             let driver = on.driver();
             let query = match driver {
+                Driver::Spanner => on
+                    .query(
+                        "select column_name as name, spanner_type as type_name, \
+                         case when is_nullable = 'YES' then 1 else 0 end as nullable, column_default as default_value, \
+                         case when is_identity = 'YES' then 1 else 0 end as auto_increment, null::text as comment \
+                         from information_schema.columns where table_schema = coalesce($1, 'public') and table_name = $2 \
+                         order by ordinal_position"
+                            .into(),
+                    )
+                    .bind(table.schema.clone())
+                    .bind(table.name.clone()),
                 Driver::Postgres => on
                     .query(
                         "select a.attname as name, format_type(a.atttypid, a.atttypmod) as type_name, \
@@ -567,6 +608,20 @@ async fn indexes(
     location: &'static Location<'static>,
 ) -> Result<Vec<Index>> {
     let query = match driver {
+        Driver::Spanner => on
+            .query(
+                "select i.index_name as name, (select string_agg(c.column_name, ',' order by c.ordinal_position) \
+                 from information_schema.index_columns c where c.table_schema = i.table_schema \
+                 and c.table_name = i.table_name and c.index_name = i.index_name \
+                 and c.ordinal_position is not null) as columns, \
+                 case when i.is_unique = 'YES' then 1 else 0 end as is_unique, \
+                 case when i.index_type = 'PRIMARY_KEY' then 1 else 0 end as is_primary \
+                 from information_schema.indexes i where i.table_schema = coalesce($1, 'public') \
+                 and i.table_name = $2 order by i.index_name"
+                    .into(),
+            )
+            .bind(table.schema.clone())
+            .bind(table.name.clone()),
         Driver::Postgres => on
             .query(
                 "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) \
@@ -649,6 +704,13 @@ fn column(driver: Driver, row: &AnyRow) -> Result<Column> {
 /// database, or the SQLite `main` database.
 async fn views(on: &mut On<'_>, schema: Option<&str>, location: &'static Location<'static>) -> Result<Vec<View>> {
     let query = match on.driver() {
+        Driver::Spanner => on
+            .query(
+                "select table_name as name, table_schema as schema, view_definition as definition \
+                 from information_schema.views where table_schema = coalesce($1, 'public') order by table_name"
+                    .into(),
+            )
+            .bind(schema.map(str::to_owned)),
         Driver::Postgres => on
             .query(
                 "select viewname as name, schemaname as schema, definition from pg_views \

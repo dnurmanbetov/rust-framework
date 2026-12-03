@@ -634,7 +634,12 @@ fn lazy_pools<DB: Backend>(entry: &Entry, endpoint: Option<&Endpoint>, mode: &Mo
         .into_iter()
         .map(|(source, host)| {
             let options = DB::options(&source, &entry.base_path, host)?;
-            let statements = Arc::new(config.init_sql.clone());
+            let mut statements = config.init_sql.clone();
+            if entry.config.source.is_spanner() {
+                // Spanner rejects DDL inside transactions; PGAdapter commits it on its own instead...
+                statements.insert(0, SqlStr::from_static(SPANNER_DDL_MODE));
+            }
+            let statements = Arc::new(statements);
             let pool = match mode {
                 Mode::Configured => PoolOptions::<DB>::new()
                     .max_connections(config.max_connections)
@@ -674,6 +679,8 @@ const PING_IDLE_AFTER: Duration = Duration::from_mins(1);
 /// can hold.
 const TEST_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+const SPANNER_DDL_MODE: &str = "SET SPANNER.DDL_TRANSACTION_MODE = 'AutocommitExplicitTransaction'";
+
 const SAVEPOINT: &[SqlStr] = &[SqlStr::from_static("SAVEPOINT laravel_checkout")];
 const RELEASE: &[SqlStr] = &[SqlStr::from_static("RELEASE SAVEPOINT laravel_checkout")];
 const ROLL_BACK: &[SqlStr] = &[
@@ -689,7 +696,7 @@ const ROLL_BACK: &[SqlStr] = &[
 /// PostgreSQL, a pinned connection runs each checkout in a savepoint, which keeps a failure to the
 /// checkout, as it would be outside tests.
 fn test_pool<DB: Backend>(config: &ConnectionConfig, statements: Arc<Vec<SqlStr>>, pinned: bool) -> PoolOptions<DB> {
-    let savepoint = pinned && matches!(DB::DRIVER, Driver::Postgres);
+    let savepoint = pinned && matches!(DB::DRIVER, Driver::Postgres | Driver::Spanner);
     let pool = PoolOptions::<DB>::new()
         .max_connections(1)
         .acquire_timeout((*config.acquire_timeout).min(TEST_ACQUIRE_TIMEOUT))

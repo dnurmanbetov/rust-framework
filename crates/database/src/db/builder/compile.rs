@@ -144,7 +144,7 @@ pub(crate) trait Parameters {
 impl Parameters for Vec<Value<'static>> {
     fn write(&mut self, driver: Driver, sql: &mut String, value: Value<'static>) {
         match driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.push(widened(value));
                 let _ = write!(sql, "${}", self.len());
             }
@@ -288,7 +288,7 @@ impl Compiler<'_> {
                 Direction::Asc => " asc",
                 Direction::Desc => " desc",
             });
-            if distance && self.driver == Driver::Postgres {
+            if distance && self.driver.is_postgres() {
                 self.sql.push_str(" nulls last");
             }
         }
@@ -302,7 +302,7 @@ impl Compiler<'_> {
                 let _ = write!(self.sql, " limit {limit}");
             }
             (None, Some(_)) => match self.driver {
-                Driver::Postgres => {}
+                Driver::Postgres | Driver::Spanner => {}
                 Driver::MySql | Driver::MariaDb => self.sql.push_str(" limit 18446744073709551615"),
                 Driver::Sqlite => self.sql.push_str(" limit -1"),
             },
@@ -321,7 +321,7 @@ impl Compiler<'_> {
         }
         self.sql.push_str(match (self.driver, lock.strength, lock.wait) {
             (_, Strength::Update, _) => " for update",
-            (Driver::Postgres, Strength::Share, _)
+            (Driver::Postgres | Driver::Spanner, Strength::Share, _)
             | (Driver::MySql, Strength::Share, Wait::Fail | Wait::SkipLocked) => " for share",
             (_, Strength::Share, _) => " lock in share mode",
         });
@@ -483,8 +483,8 @@ impl Compiler<'_> {
         }
         let operand = self.compared(left, &[right])?;
         self.sql.push_str(match (self.driver, negated) {
-            (Driver::Postgres, false) => " is distinct from ",
-            (Driver::Postgres, true) => " is not distinct from ",
+            (Driver::Postgres | Driver::Spanner, false) => " is distinct from ",
+            (Driver::Postgres | Driver::Spanner, true) => " is not distinct from ",
             (Driver::Sqlite, false) => " is not ",
             (Driver::Sqlite, true) => " is ",
             (Driver::MySql | Driver::MariaDb, _) => " <=> ",
@@ -532,7 +532,7 @@ impl Compiler<'_> {
     fn like(&mut self, expr: &Expr, pattern: &Expr, escape: Escape, case: Case, negated: bool) -> Result<()> {
         let not = if negated { " not" } else { "" };
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.cast_operand(expr)?;
                 let operator = match case {
                     Case::Insensitive => "ilike",
@@ -595,9 +595,9 @@ impl Compiler<'_> {
             return Ok(Operand::Plain);
         };
         let operand = match self.driver {
-            Driver::Postgres if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
+            Driver::Postgres | Driver::Spanner if values.iter().all(|value| is_json_scalar(value)) => Operand::Jsonb,
             Driver::MySql | Driver::MariaDb => Operand::BooleanText,
-            Driver::Postgres | Driver::Sqlite => Operand::Plain,
+            Driver::Postgres | Driver::Spanner | Driver::Sqlite => Operand::Plain,
         };
         self.json_read(path, operand == Operand::Jsonb)?;
 
@@ -625,7 +625,7 @@ impl Compiler<'_> {
             ExprKind::Value(value) => self.bind(value.clone()),
             // MySQL names the incoming row with the alias the insert gives it, and MariaDB has no row alias...
             ExprKind::Excluded(column) => match self.driver {
-                Driver::Postgres | Driver::MySql | Driver::Sqlite => {
+                Driver::Postgres | Driver::Spanner | Driver::MySql | Driver::Sqlite => {
                     self.identifier("excluded");
                     self.sql.push('.');
                     self.identifier(column);
@@ -654,7 +654,7 @@ impl Compiler<'_> {
                 self.sql.push_str("cast(avg(");
                 self.expr(expr)?;
                 self.sql.push_str(match self.driver {
-                    Driver::Postgres => ") as double precision)",
+                    Driver::Postgres | Driver::Spanner => ") as double precision)",
                     Driver::MySql | Driver::MariaDb => ") as double)",
                     Driver::Sqlite => ") as real)",
                 });
@@ -677,7 +677,7 @@ impl Compiler<'_> {
             ExprKind::Null => self.sql.push_str("null"),
             ExprKind::Vector(embedding) => self.vector(embedding)?,
             ExprKind::CosineDistance(left, right) => match self.driver {
-                Driver::Postgres => self.parenthesized(|compiler| {
+                Driver::Postgres | Driver::Spanner => self.parenthesized(|compiler| {
                     compiler.expr(left)?;
                     compiler.sql.push_str(" <=> ");
                     compiler.expr(right)
@@ -692,7 +692,7 @@ impl Compiler<'_> {
                 Driver::MySql | Driver::Sqlite => return Err(vectors_unsupported()),
             },
             ExprKind::Random => self.sql.push_str(match self.driver {
-                Driver::Postgres | Driver::Sqlite => "random()",
+                Driver::Postgres | Driver::Spanner | Driver::Sqlite => "random()",
                 Driver::MySql | Driver::MariaDb => "rand()",
             }),
             ExprKind::Sequence(matches) => {
@@ -755,7 +755,7 @@ impl Compiler<'_> {
 
     fn function(&mut self, function: Function, expr: &Expr) -> Result<()> {
         match self.driver {
-            Driver::Postgres => match function {
+            Driver::Postgres | Driver::Spanner => match function {
                 Function::Date | Function::Time => {
                     self.cast_operand(expr)?;
                     self.sql.push_str(if matches!(function, Function::Date) {
@@ -812,7 +812,7 @@ impl Compiler<'_> {
     fn json_read(&mut self, path: &JsonPath, jsonb: bool) -> Result<()> {
         let (column, json) = (&path.column, path.keys.as_slice());
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.column_name(column);
                 if jsonb {
                     self.sql.push_str("::jsonb");
@@ -907,7 +907,7 @@ impl Compiler<'_> {
         // A missing path makes containment NULL, which `not` keeps NULL. `coalesce` makes it
         // false, so the negation matches those rows, as it does on SQLite.
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let json = value.to_encoded_json()?;
                 self.sql.push_str("coalesce(");
                 self.jsonb_at(expr, None)?;
@@ -981,7 +981,7 @@ impl Compiler<'_> {
             ));
         };
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let (kind, test) = match last {
                     JsonKey::Key(_) => ("object", "jsonb_exists"),
                     JsonKey::Index(_) => ("array", "jsonb_array_length"),
@@ -1024,7 +1024,7 @@ impl Compiler<'_> {
             return Err(crate::error::fail("`db::search` needs at least one column"));
         }
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 let query = match search.mode {
                     SearchMode::Natural => "plainto_tsquery",
                     SearchMode::Phrase => "phraseto_tsquery",
@@ -1078,7 +1078,7 @@ impl Compiler<'_> {
     fn vector(&mut self, embedding: &[f32]) -> Result<()> {
         let text = vector_text(embedding);
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.bind(Value::Text(Some(text.into())));
                 self.sql.push_str("::vector");
             }
@@ -1095,7 +1095,7 @@ impl Compiler<'_> {
 
     fn json_length(&mut self, expr: &Expr) -> Result<()> {
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.sql.push_str("jsonb_array_length(");
                 self.jsonb_at(expr, None)?;
             }
@@ -1167,7 +1167,7 @@ impl Compiler<'_> {
 
     fn json_write(&mut self, name: &str, writes: &[(&[JsonKey], &Expr)]) -> Result<()> {
         match self.driver {
-            Driver::Postgres => {
+            Driver::Postgres | Driver::Spanner => {
                 self.sql.push_str(&"jsonb_set(".repeat(writes.len()));
                 self.identifier(name);
                 self.sql.push_str("::jsonb");
@@ -1273,12 +1273,14 @@ impl Compiler<'_> {
         self.table(
             "insert",
             table,
-            matches!(self.driver, Driver::Postgres | Driver::Sqlite),
+            matches!(self.driver, Driver::Postgres | Driver::Spanner | Driver::Sqlite),
         )?;
         if columns.is_empty() {
             match self.driver {
-                Driver::Postgres | Driver::Sqlite if rows.len() == 1 => self.sql.push_str(" default values"),
-                Driver::Postgres | Driver::Sqlite => {
+                Driver::Postgres | Driver::Spanner | Driver::Sqlite if rows.len() == 1 => {
+                    self.sql.push_str(" default values")
+                }
+                Driver::Postgres | Driver::Spanner | Driver::Sqlite => {
                     return Err(crate::error::fail(
                         "an insert of several rows needs at least one column",
                     ));
@@ -1307,7 +1309,7 @@ impl Compiler<'_> {
         match conflict {
             Conflict::Fail => {}
             Conflict::Ignore => {
-                if self.driver == Driver::Postgres {
+                if self.driver.is_postgres() {
                     self.sql.push_str(" on conflict do nothing");
                 }
             }
@@ -1319,7 +1321,7 @@ impl Compiler<'_> {
                     return Err(crate::error::fail("`upsert` needs at least one column to update"));
                 }
                 match self.driver {
-                    Driver::Postgres | Driver::Sqlite => {
+                    Driver::Postgres | Driver::Spanner | Driver::Sqlite => {
                         self.sql.push_str(" on conflict ");
                         self.parenthesized(|compiler| compiler.list(unique_by))?;
                         self.sql.push_str(" do update set ");
@@ -1396,12 +1398,12 @@ impl Compiler<'_> {
 
     fn truncate(&mut self, table: &Source) -> Result<()> {
         self.sql.push_str(match self.driver {
-            Driver::Postgres => "truncate ",
+            Driver::Postgres | Driver::Spanner => "truncate ",
             Driver::MySql | Driver::MariaDb => "truncate table ",
             Driver::Sqlite => "delete from ",
         });
         self.table("truncate", table, false)?;
-        if self.driver == Driver::Postgres {
+        if self.driver.is_postgres() {
             self.sql.push_str(" restart identity cascade");
         }
 
